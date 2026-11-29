@@ -558,9 +558,6 @@ impl Resources {
                         wgpu::StencilState { front: f, back: f, read_mask: 1, write_mask: 0 }
                     }
                 };
-                // 鸿蒙 GLES/ANGLE 上，wgpu 要求当 format 是深度/模板格式（如 Depth24PlusStencil8）
-                // 时 depth_write_enabled/depth_compare 必须显式 Some，否则 set_pipeline 校验失败、
-                // 整帧被丢弃，画布全黑。上游桌面端用的是 None，但 HarmonyOS 必须改写。
                 wgpu::DepthStencilState { format, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil, bias: wgpu::DepthBiasState::default() }
             })
         };

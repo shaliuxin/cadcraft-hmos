@@ -704,6 +704,8 @@ fn services() -> cadcraft_ui_egui::Services {
         // 0.19.0 新增：选 `.pgp` 别名文件（起始文件夹为 Option<&str>，空串即默认）。
         pick_pgp: Some(Box::new(|folder: Option<&str>| file_pick("pgp", folder.unwrap_or("")))),
         no_file_system: false,
+        // 0.21.0 新增：macOS 退出钩子（OHOS 无此需求，置 None）。
+        at_exit: None,
     }
 }
 
