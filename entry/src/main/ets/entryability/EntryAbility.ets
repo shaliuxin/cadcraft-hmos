@@ -50,6 +50,24 @@ export default class EntryAbility extends UIAbility {
     if (AppStorage.get<string>('cadcraftSystemTheme') === undefined) {
       this.syncSystemTheme(this.context.config?.colorMode);
     }
+    // 总纲 §49 关窗保存确认铁律：系统 × 触发 windowWillClose，必须拦截（return true）
+    // 并转发 native.close() → Rust 关窗守卫（有未保存文档弹「是否保存」，无则放行退出）。
+    // 不拦截则系统直接销毁 ability，未保存数据静默丢失（用户实测缺陷 #80 根因①）。
+    try {
+      const mainWindow = windowStage.getMainWindowSync();
+      mainWindow.on('windowWillClose', async (): Promise<boolean> => {
+        console.info('CADCraft windowWillClose intercepted, forwarding to native close guard');
+        try {
+          native.close();
+          return true;
+        } catch (error) {
+          console.warn(`CADCraft native.close failed: ${(error as Error).message}`);
+          return false;
+        }
+      });
+    } catch (error) {
+      console.warn(`CADCraft windowWillClose subscribe failed: ${(error as Error).message}`);
+    }
     windowStage.loadContent('pages/Index', (error: BusinessError) => {
       if (error.code) {
         console.error(`CADCraft page failed: ${error.code} ${error.message}`);

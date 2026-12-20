@@ -42,8 +42,34 @@ changelog entry.
 
 ### Added
 
+- On Wayland, add `WindowExtWayland::activate_with_token`, which activates an existing window
+  with an activation token obtained elsewhere (e.g. the launcher's), consuming it.
 - On Wayland, report `HoveredFile`, `HoveredFileCancelled` and `DroppedFile` for files dragged
   onto a window, through a `wl_data_device` bound for each seat.
 - On Wayland, add `ActiveEventLoopExtWayland::clipboard` and `platform::wayland::Clipboard`, which
   read and write text on the clipboard through winit's data device, so toolkits don't need to bind
   a second one.
+- On Wayland, report two-finger touchpad `PinchGesture` and `RotationGesture` on compositors that
+  support the pointer gestures protocol.
+
+### Changed
+
+- On Wayland, window blur needs the new `wayland-kde-blur` feature, which is off by default and not
+  part of `wayland`. Without it, `Window::set_blur` and `WindowAttributes::with_blur` do nothing on
+  Wayland. The implicit `wayland-protocols-plasma` feature has been removed; enable
+  `wayland-kde-blur` instead.
+
+### Fixed
+
+- On Windows, keys held when a menu opens (the window menu that Alt+Space opens, a menu bar or a
+  popup menu) get a synthetic release and the modifiers are cleared, as when the window loses
+  focus. The menu takes their key-ups, so Alt and Space stayed pressed after it closed. A key
+  whose character was still queued when the window lost focus or a menu opened is no longer
+  pressed again by that character after its release.
+- On macOS, events queued while another event was handled (a window the app moves or resizes
+  in response) are delivered during a live resize, a drag or a modal too, instead of after it
+  ends, so the app's other windows follow the resize.
+- On Wayland, a window whose frame callback never arrives no longer stops redrawing for good: once
+  the callback has been pending for a second on a window that had input, focus or a configure
+  since, `RedrawRequested` goes ahead without it. A window that is hidden or suspended keeps
+  waiting.

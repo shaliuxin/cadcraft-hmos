@@ -1,6 +1,6 @@
 [package]
 name = "cadcraft-hmos"
-version = "0.21.0"
+version = "0.22.1"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
@@ -65,6 +65,14 @@ craft-mime = { path = "../../vendor/craft-libs/crates/mime" }
 craft-csv = { path = "../../vendor/craft-libs/crates/csv" }
 craft-svg = { path = "../../vendor/craft-libs/crates/svg" }
 craft-font-catalog = { path = "../../vendor/craft-libs/crates/font-catalog" }
+# 0.22.1 新增的传递依赖（上游经 git 源引入），重定向到本地 vendor 保持离线自包含：
+craft-atomic = { path = "../../vendor/craft-libs/crates/atomic" }
+craft-automation = { path = "../../vendor/craft-libs/crates/automation" }
+craft-control = { path = "../../vendor/craft-libs/crates/control" }
+craft-control-protocol = { path = "../../vendor/craft-libs/crates/control-protocol" }
+craft-flags = { path = "../../vendor/craft-libs/crates/flags" }
+craft-i18n = { path = "../../vendor/craft-libs/crates/i18n" }
+craft-platform = { path = "../../vendor/craft-libs/crates/platform" }
 krilla = { path = "../../vendor/craft-libs/vendor/krilla" }
 hayro-syntax = { path = "../../vendor/craft-libs/vendor/hayro-syntax" }
 hayro-jbig2 = { path = "../../vendor/craft-libs/vendor/hayro-jbig2" }
@@ -72,7 +80,7 @@ hayro-interpret = { path = "../../vendor/craft-libs/vendor/hayro-interpret" }
 hayro-cmap = { path = "../../vendor/craft-libs/vendor/hayro-cmap" }
 hayro-postscript = { path = "../../vendor/craft-libs/vendor/hayro-postscript" }
 
-# craft-libs 在 cadcraft 上游以 git 声明（rev 8fa4db64…；craft-update 例外 6e03f65…），
+# craft-libs 在 cadcraft 上游以 git 声明（rev 85856141…），
 # 跨 workspace 后 [patch.crates-io] 覆盖不到 git 源，必须按 git URL 单独建表。
 [patch."https://github.com/storytold/craft-libs"]
 craft-ui = { path = "../../vendor/craft-libs/crates/ui" }
@@ -92,6 +100,14 @@ craft-mime = { path = "../../vendor/craft-libs/crates/mime" }
 craft-csv = { path = "../../vendor/craft-libs/crates/csv" }
 craft-svg = { path = "../../vendor/craft-libs/crates/svg" }
 craft-font-catalog = { path = "../../vendor/craft-libs/crates/font-catalog" }
+# 0.22.1 新增的传递依赖（上游经 git 源引入），重定向到本地 vendor 保持离线自包含：
+craft-atomic = { path = "../../vendor/craft-libs/crates/atomic" }
+craft-automation = { path = "../../vendor/craft-libs/crates/automation" }
+craft-control = { path = "../../vendor/craft-libs/crates/control" }
+craft-control-protocol = { path = "../../vendor/craft-libs/crates/control-protocol" }
+craft-flags = { path = "../../vendor/craft-libs/crates/flags" }
+craft-i18n = { path = "../../vendor/craft-libs/crates/i18n" }
+craft-platform = { path = "../../vendor/craft-libs/crates/platform" }
 krilla = { path = "../../vendor/craft-libs/vendor/krilla" }
 hayro-syntax = { path = "../../vendor/craft-libs/vendor/hayro-syntax" }
 hayro-jbig2 = { path = "../../vendor/craft-libs/vendor/hayro-jbig2" }

@@ -34,3 +34,6 @@ _*.png
 _*.jpg
 _*.bmp
 verify-*.jpeg
+
+# Session diagnostic logs (hilog captures, diag dumps) — not project source
+_*.log

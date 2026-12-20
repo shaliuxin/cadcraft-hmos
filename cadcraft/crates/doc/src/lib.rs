@@ -31,8 +31,8 @@ pub use cadcraft_geom as geom;
 pub use constraint::*;
 pub use entity::*;
 pub use extents::{
-    BlockBoundsCache, MAX_BLOCK_DEPTH, entity_bounds, entity_bounds_cached, extent_bounds, extent_bounds_cached, ole_frame, ole_frame_accepts,
-    ole_frame_transform,
+    BlockBoundsCache, MAX_BLOCK_DEPTH, ViewportBounds, entity_bounds, entity_bounds_cached, extent_bounds, extent_bounds_cached, ole_frame,
+    ole_frame_accepts, ole_frame_transform, point_on_defpoints,
 };
 pub use format::Format;
 pub use gdt::*;
@@ -41,7 +41,7 @@ pub use names::{Named, NamedList, NamedMap};
 pub use plotstyle::*;
 pub use plotter::*;
 pub use raster::{Raster, Rasters};
-pub use refedit::{RefEdit, WorkItem};
+pub use refedit::{RefEdit, WorkItem, XrefSource};
 pub use store::EntityStore;
 pub use tables::*;
 pub use xclip::{ClipBoundary, MAX_CLIP_VERTICES};
@@ -54,6 +54,8 @@ pub const HANDLE_LIMIT: u64 = u64::MAX - 0xFFFF_FFFF;
 /// File data CADCraft doesn't model, kept for saving (#528).
 pub mod dynblock;
 pub mod foreign;
+/// The cancel flag and progress a host shares with a file read on another thread (#3830).
+pub mod read_control;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DocError {
@@ -121,6 +123,9 @@ pub struct Drawing {
     pub model: EntityStore,
     /// Model layout's page setup, or the default extents-to-fit setup for a new drawing.
     pub model_page: Option<PageSetup>,
+    /// The Model layout's own flags as the file had them (see [`Layout::flags`]); `None` for a
+    /// new drawing.
+    pub model_layout_flags: Option<i64>,
     /// Layouts in list order (`tab_order` orders the tabs); [`Drawing::layout`] looks them up by name.
     pub layouts: NamedList<Layout>,
     /// The layout a file marks active (its block is `*Paper_Space`, the others `*Paper_SpaceN`),
@@ -174,6 +179,9 @@ pub struct Drawing {
     /// turns those indices into the written table's (#3094). An empty name stands for a record
     /// without one. Empty for a drawing not read from a file.
     pub proxy_layers: Vec<String>,
+    /// The LTYPE table of that file in the same way, without ByBlock and ByLayer (proxy graphics
+    /// count the others).
+    pub proxy_linetypes: Vec<String>,
 }
 
 impl Default for Drawing {
@@ -219,6 +227,7 @@ impl Drawing {
             blocks: NamedMap::default(),
             model: EntityStore::new(),
             model_page: None,
+            model_layout_flags: None,
             layouts: vec![Layout::new("Layout1", 1), Layout::new("Layout2", 2)].into(),
             active_layout: None,
             views: Vec::new(),
@@ -240,6 +249,7 @@ impl Drawing {
             portable_fonts: false,
             rasters: Rasters::default(),
             proxy_layers: Vec::new(),
+            proxy_linetypes: Vec::new(),
         }
     }
 
@@ -339,6 +349,29 @@ impl Drawing {
     pub fn text_style(&self, name: &str) -> Option<&TextStyle> {
         self.text_styles.by_name(name)
     }
+    /// The height a TEXT, ATTRIB or ATTDEF is drawn and measured at: its own, unless its file
+    /// stored none (0, which the DXF reader keeps as 1e-9); then the height a new text gets, its
+    /// style's fixed height, else TEXTSIZE (2.5 when neither is positive). The stored value is
+    /// left as read, so saving writes it back unchanged.
+    pub fn text_height(&self, t: &Text) -> f64 {
+        self.usable_text_height(t.height, &t.style)
+    }
+    /// The height an MTEXT is laid out and measured at, by the rule of [`Self::text_height`].
+    pub fn mtext_height(&self, t: &MText) -> f64 {
+        self.usable_text_height(t.height, &t.style)
+    }
+    fn usable_text_height(&self, own: f64, style: &str) -> f64 {
+        let usable = |h: f64| h.is_finite() && h > 1e-9;
+        if usable(own) {
+            return own;
+        }
+        let fixed = self.text_style(style).map_or(0.0, |s| s.height);
+        if usable(fixed) {
+            return fixed;
+        }
+        let size = self.header.f64("TEXTSIZE", 2.5);
+        if usable(size) { size } else { 2.5 }
+    }
     /// The first dimension style named `name`, without case.
     pub fn dim_style(&self, name: &str) -> Option<&DimStyle> {
         self.dim_styles.by_name(name)
@@ -359,19 +392,16 @@ impl Drawing {
             }
             let Some(cv) = serde_json::to_value(&cand).ok().and_then(|c| c.get(*field).cloned()) else { continue };
             let same = match (base.get(*field), &cv) {
-                // Text style and arrow block names compare without case.
+                // An empty dimension linetype names ByBlock. DWG can spell that builtin explicitly.
                 (Some(serde_json::Value::String(a)), serde_json::Value::String(b))
-                    if matches!(
-                        *field,
-                        "textStyle"
-                            | "arrowBlock"
-                            | "arrowBlock1"
-                            | "arrowBlock2"
-                            | "leaderArrowBlock"
-                            | "dimLinetype"
-                            | "extLinetype1"
-                            | "extLinetype2"
-                    ) =>
+                    if matches!(*field, "dimLinetype" | "extLinetype1" | "extLinetype2") =>
+                {
+                    let a = if a.is_empty() { "ByBlock" } else { a };
+                    let b = if b.is_empty() { "ByBlock" } else { b };
+                    a.eq_ignore_ascii_case(b)
+                }
+                (Some(serde_json::Value::String(a)), serde_json::Value::String(b))
+                    if matches!(*field, "textStyle" | "arrowBlock" | "arrowBlock1" | "arrowBlock2" | "leaderArrowBlock") =>
                 {
                     a.eq_ignore_ascii_case(b)
                 }
@@ -498,7 +528,14 @@ impl Drawing {
         e.common.visible && self.layer(&e.common.layer).is_none_or(|l| !l.frozen) && !self.is_hidden_object(e.handle)
     }
 
-    /// Bounds of the entities in a space that count in its extents ([`Drawing::in_extents`]).
+    /// Whether `e` is a layout's own viewport ([`Viewport::is_sheet`]) in paper space `space`: it
+    /// is left out of that space's extents.
+    pub fn is_sheet_viewport(space: &Space, e: &Entity) -> bool {
+        matches!(space, Space::Paper(_)) && matches!(&e.kind, EntityKind::Viewport(v) if v.is_sheet())
+    }
+
+    /// Bounds of the entities in a space that count in its extents ([`Drawing::in_extents`]); a
+    /// layout's own viewport (id 1) is not one of them.
     pub fn extents(&self, space: &Space) -> cadcraft_geom::Bounds2 {
         let mut b = cadcraft_geom::Bounds2::EMPTY;
         // One block-bounds cache for the whole space: every reference to a block reuses its
@@ -506,7 +543,7 @@ impl Drawing {
         let mut cache = BlockBoundsCache::default();
         if let Some(store) = self.space(space) {
             for e in store.iter() {
-                if self.in_extents(e) {
+                if self.in_extents(e) && !Self::is_sheet_viewport(space, e) {
                     b = b.union(&extent_bounds_cached(self, e, &mut cache));
                 }
             }

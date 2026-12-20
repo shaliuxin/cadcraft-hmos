@@ -431,9 +431,18 @@ fn worker(config: Config, rx: mpsc::Receiver<Message>) {
     let mut events: Vec<egui::Event> = Vec::new();
     let mut input_state = input::State::default();
     let mut close = false;
+    // #80 关窗守卫链（与桌面宿主 apps/cadcraft/src/main.rs 同构）：quit_requested 锁存
+    // 「用户请求退出」信号（Quit 菜单 / 关窗状态机完成时 CadApp 置位，宿主 take 消费）；
+    // terminating 表示「已 Confirm 并通知宿主退出」，防止重复通知。
+    let mut quit_requested = false;
+    let mut terminating = false;
+    // #79 诊断帧计数器（周期性把帧管线状态写入 hilog）。
+    let mut frame_count: u64 = 0;
     // 软键盘显隐：egui 的 TextEdit 获得焦点时会把 `platform_output.ime` 置为 Some，
     // 失焦置 None。只在**状态变化**时通知 ArkTS，避免每帧刷消息。
     let mut ime_shown = false;
+    // #78 排查：上一帧命令行缓冲（变化时写诊断文件）。
+    let mut diag_last_buf = String::new();
     let mut gpu_installed = false;
 
     ctx.set_request_repaint_callback(|info| send(Message::Wake(info.delay)));
@@ -446,7 +455,8 @@ fn worker(config: Config, rx: mpsc::Receiver<Message>) {
                 Ok(m) => m,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     deadline = None;
-                    if active && visible && render.attached() {
+                    // #80：close 校验期间即使 active=false 也要继续排 vsync（关窗守卫不能停）。
+                    if (active || close) && visible && render.attached() {
                         unsafe { sc_request_vsync() };
                     }
                     continue;
@@ -507,6 +517,10 @@ fn worker(config: Config, rx: mpsc::Receiver<Message>) {
                         }
                     }
                     Message::Input(value) => {
+                        if value.kind == "ime" {
+                            // #78 排查：ArkTS 提交链在 hilog 不可见，写沙箱文件供 hdc 拉回。
+                            ime_diag(&config.files, &format!("rust Input ime op={} text={}", value.op, value.text));
+                        }
                         if value.kind == "system_theme" {
                             let dark = value.text.eq_ignore_ascii_case("dark");
                             appearance::set_dark(dark);
@@ -540,12 +554,24 @@ fn worker(config: Config, rx: mpsc::Receiver<Message>) {
                         deadline = Some(Instant::now());
                     }
                     Message::Close => {
+                        // #80：ArkTS（windowWillClose/onBackPress → native.close()）已拦截系统
+                        // 关窗请求。这里强制恢复 active：系统拆除 ability 的过程中 active 可能
+                        // 已是 false，不恢复则下一帧关窗守卫被 !active 过滤，「是否保存」弹窗
+                        // 失去弹出机会（未保存数据静默丢失）。
+                        active = true;
                         bridge::resume();
                         close = true;
                         deadline = Some(Instant::now());
+                        bridge::notify(
+                            0,
+                            "diagnostic",
+                            "close guard: system close forwarded, validating unsaved documents",
+                            &[],
+                        );
                     }
                     Message::Wake(delay) => {
-                        if active && visible {
+                        // #80：close 校验期间即使 active=false 也要接受唤醒排帧。
+                        if (active || close) && visible {
                             if let Some(next) = Instant::now().checked_add(delay) {
                                 deadline = Some(deadline.map_or(next, |d| d.min(next)));
                             }
@@ -562,7 +588,9 @@ fn worker(config: Config, rx: mpsc::Receiver<Message>) {
                         deadline = Some(Instant::now());
                     }
                     Message::Frame => {
-                        if !active || !visible {
+                        // #80：active=false 时仍要跑关窗守卫（close=true），否则
+                        // 「是否保存」弹窗永远弹不出来。
+                        if (!active || !visible) && !close {
                             return Ok(());
                         }
                         if !render.attached() {
@@ -572,6 +600,8 @@ fn worker(config: Config, rx: mpsc::Receiver<Message>) {
                             render.width as f32 / config.scale,
                             render.height as f32 / config.scale,
                         );
+                        // #79：take 前记录「本帧是否有用户输入」，供画后补帧排程判定。
+                        let had_input = !events.is_empty();
                         let mut raw = egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                             time: Some(started.elapsed().as_secs_f64()),
@@ -592,6 +622,11 @@ fn worker(config: Config, rx: mpsc::Receiver<Message>) {
                         ui_pass_in_progress.set(true);
                         let output = editor_frame(&ctx, &mut app, raw);
                         ui_pass_in_progress.set(false);
+                        // #78 排查：命令行缓冲变化（keyboard() 消费了 Ime 事件）时写诊断文件。
+                        if app.cmd.buffer != diag_last_buf {
+                            diag_last_buf = app.cmd.buffer.clone();
+                            ime_diag(&config.files, &format!("buffer={:?}", diag_last_buf));
+                        }
                         for command in &output.platform_output.commands {
                             if let egui::OutputCommand::OpenUrl(url) = command {
                                 bridge::notify(0, "url", &url.url, &[]);
@@ -609,13 +644,42 @@ fn worker(config: Config, rx: mpsc::Receiver<Message>) {
                             commands.extend(v.commands.clone());
                             repaint_delay = Some(v.repaint_delay);
                         }
-                        match close_action(validating_close, &commands) {
-                            CloseAction::Confirm => bridge::notify(0, "close", "", &[]),
-                            CloseAction::Request => {
-                                close = true;
-                                deadline = Some(Instant::now());
+                        // #80：锁存退出请求（take 语义，与桌面宿主一致），进入 terminating
+                        // 后不再做任何判定，避免重复通知宿主退出。
+                        quit_requested |= app.quit_requested;
+                        app.quit_requested = false;
+                        if !terminating {
+                            match close_action(validating_close, &commands, quit_requested) {
+                                CloseAction::Confirm => {
+                                    bridge::notify(
+                                        0,
+                                        "diagnostic",
+                                        "close guard: confirmed, notifying host",
+                                        &[],
+                                    );
+                                    bridge::notify(0, "close", "", &[]);
+                                    terminating = true;
+                                }
+                                CloseAction::Request => {
+                                    // Quit 菜单/关窗状态机完成：下一帧再注入
+                                    // ViewportEvent::Close，走完整守卫链（有未保存文档
+                                    // → 弹「是否保存」，干净 → Confirm 退出）。
+                                    close = true;
+                                    deadline = Some(Instant::now());
+                                }
+                                CloseAction::Cancel => {
+                                    if validating_close {
+                                        bridge::notify(
+                                            0,
+                                            "diagnostic",
+                                            "close guard: unsaved changes pending, window kept",
+                                            &[],
+                                        );
+                                    }
+                                    deadline = Some(Instant::now());
+                                }
+                                CloseAction::None => {}
                             }
-                            CloseAction::Cancel | CloseAction::None => {}
                         }
                         let painted = render.paint(&ctx, output)?;
                         if first_frame_marker(painted) {
@@ -623,7 +687,8 @@ fn worker(config: Config, rx: mpsc::Receiver<Message>) {
                         }
                         // 按 egui 的 `repaint_delay` 排下一帧：视口在动时它是 0（连续重绘），
                         // 静止时是一个很大的值或 MAX（等输入/vsync 唤醒），避免空转耗电。
-                        if painted && active && visible && render.attached() {
+                        // #80：close 校验期间同样要排帧（守卫状态机需要逐帧推进）。
+                        if painted && (active || close) && visible && render.attached() {
                             deadline = match repaint_delay {
                                 Some(delay) if delay.is_zero() => Some(Instant::now()),
                                 Some(delay) if delay < Duration::from_secs(3600) => {
@@ -631,6 +696,24 @@ fn worker(config: Config, rx: mpsc::Receiver<Message>) {
                                 }
                                 _ => None,
                             };
+                        }
+                        // #79 画布一帧延迟兜底：用户真机实测「画完任意图形都不立即显示，
+                        // 要等画下一次才显示出上一次的东西」，而代码走查确认整条管线
+                        // （触摸直达→事件合成→实体创建→列表重建→paint）同帧完成，
+                        // 矛盾指向表面呈现/合成时序：本帧有输入且 egui 判静止
+                        // （deadline=None）时强制补排一帧，让刚画的内容立即可见。
+                        if had_input && deadline.is_none() && painted && visible && render.attached()
+                        {
+                            deadline = Some(Instant::now());
+                        }
+                        // #79 诊断：周期性把帧管线状态写入 hilog，供真机测试后采集，
+                        // 判定「画了不显」是否为呈现层问题。
+                        frame_count += 1;
+                        if frame_count % 300 == 0 {
+                            log::info!(
+                                "[cc] frame {frame_count} had_input={had_input} painted={painted} repaint_delay={repaint_delay:?} scheduled={}",
+                                deadline.is_some()
+                            );
                         }
                     }
                 }
@@ -664,6 +747,11 @@ fn editor_frame(
     ctx.run_ui(raw, |ui| {
         if ui.ctx().current_pass_index() == 0 {
             app.logic(ui.ctx());
+            // #80 关窗守卫：桌面宿主在 logic 之后同拍调用 close_path（framework.rs 文档
+            // 的接线顺序：install→raw_input_hook→close_path(logic 最后)→before_ui）。
+            // 缺这一句，注入的 ViewportEvent::Close 无人校验，「是否保存」弹窗
+            // 永远弹不出来（用户实测「点 × 直接退出、数据丢失」的根因③）。
+            app.close_path(ui.ctx());
         }
         app.ui(ui);
     })
@@ -678,13 +766,32 @@ enum CloseAction {
     Confirm,
 }
 
+/// #78 排查诊断：追加一行到沙箱文件（与 ArkTS imeDiag 同文件），hdc 拉回分析。
+fn ime_diag(dir: &str, line: &str) {
+    use std::io::Write;
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{}/ime_diag.log", dir)) {
+        let _ = writeln!(f, "[{}] {}", ms, line);
+    }
+}
+
 #[cfg(target_env = "ohos")]
-fn close_action(validating: bool, commands: &[egui::ViewportCommand]) -> CloseAction {
+fn close_action(
+    validating: bool,
+    commands: &[egui::ViewportCommand],
+    quit_requested: bool,
+) -> CloseAction {
     if commands.contains(&egui::ViewportCommand::CancelClose) {
         CloseAction::Cancel
     } else if validating {
         CloseAction::Confirm
-    } else if commands.contains(&egui::ViewportCommand::Close) {
+    } else if quit_requested || commands.contains(&egui::ViewportCommand::Close) {
+        // #80：Quit 菜单只置 quit_requested（不置 quit_confirmed），有未保存文档时
+        // 必须经 Request → 下帧注入 ViewportEvent::Close → close_path 完整守卫链
+        // （dirty → 弹框暂缓；clean → Confirm 退出），直接 Confirm 会丢数据。
         CloseAction::Request
     } else {
         CloseAction::None
@@ -704,6 +811,9 @@ fn services() -> cadcraft_ui_egui::Services {
         // 0.19.0 新增：选 `.pgp` 别名文件（起始文件夹为 Option<&str>，空串即默认）。
         pick_pgp: Some(Box::new(|folder: Option<&str>| file_pick("pgp", folder.unwrap_or("")))),
         no_file_system: false,
+        // 0.22.1 新增：在系统文件管理器中打开文件夹（plot styles 面板的 "Open folder" 按钮）。
+        // OHOS 沙箱没有可被外部打开的文件管理器，按上游 web 版惯例置 None（UI 会隐藏该按钮）。
+        open_folder: None,
         // 0.21.0 新增：macOS 退出钩子（OHOS 无此需求，置 None）。
         at_exit: None,
     }

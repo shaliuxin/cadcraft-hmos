@@ -171,15 +171,17 @@ impl GpuRender {
     }
 
     pub fn egui_render_state(&self) -> egui_wgpu::RenderState {
-        egui_wgpu::RenderState {
-            adapter: self.adapter.clone(),
-            available_adapters: vec![self.adapter.clone()],
-            instance: self.instance.clone(),
-            device: self.device.clone(),
-            queue: self.queue.clone(),
-            target_format: self.config.format,
-            renderer: self.renderer.clone(),
-        }
+        // 0.22.1: egui-wgpu 0.37 给 RenderState 加了私有字段 device_lost，不能用 struct literal
+        // 组装；改用 fork 内新增的 from_existing_parts 构造器（共享同一 device/queue）。
+        egui_wgpu::RenderState::from_existing_parts(
+            self.adapter.clone(),
+            vec![self.adapter.clone()],
+            self.instance.clone(),
+            self.device.clone(),
+            self.queue.clone(),
+            self.config.format,
+            self.renderer.clone(),
+        )
     }
 
     pub fn resize(&mut self, w: u32, h: u32) -> Result<(), String> {
